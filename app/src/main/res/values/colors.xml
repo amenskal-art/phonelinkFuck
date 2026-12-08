@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- IQScanner's "Midnight" theme (the desktop app's), and the live view's colours -->
+<resources>
+    <color name="bg">#FF0A0E16</color>
+    <color name="surface">#FF0F141F</color>
+    <color name="panel">#FF111725</color>
+    <color name="card">#FF161D2D</color>
+    <color name="hover">#FF1D2638</color>
+    <color name="border">#FF222B3D</color>
+    <color name="accent">#FF2F7BFF</color>
+    <color name="accent2">#FF5AA2FF</color>
+    <color name="text">#FFE7EBF3</color>
+    <color name="muted">#FF8C96AA</color>
+    <color name="faint">#FF5C6578</color>
+    <color name="success">#FF2ECC71</color>
+    <color name="warning">#FFF5A623</color>
+    <color name="danger">#FFFF5A5F</color>
+    <color name="aim">#FFFF4FD8</color>
+    <color name="cover">#FF22D3EE</color>
+    <color name="ink">#FF0C0E12</color>
+</resources>

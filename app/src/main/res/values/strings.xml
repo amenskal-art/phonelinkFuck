@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">IQScanner Link</string>
+    <string name="status">STATUS</string>
+    <string name="scan">SCAN</string>
+    <string name="row_pc">PC link</string>
+    <string name="row_scanner">Scanner</string>
+    <string name="row_tracking">Tracking</string>
+    <string name="row_cloud">Cloud</string>
+    <string name="aim_assist">AIM ASSIST</string>
+    <string name="free">FREE</string>
+    <string name="zero">0</string>
+    <string name="dash">–</string>
+    <string name="tile_views">SEGMENTS</string>
+    <string name="tile_targets">TARGETS</string>
+    <string name="tile_stream">FPS TO PC</string>
+    <string name="start">Start scan</string>
+    <string name="add_view">Add segment</string>
+    <string name="new_spot">New spot</string>
+    <string name="build_3d">Build 3D</string>
+    <string name="rescan">Re-scan</string>
+    <string name="scan_settings">Scan settings</string>
+    <string name="building_title">BUILDING IN 3D ON THE PC</string>
+    <string name="build_fold">Fold the build card</string>
+    <string name="build_unfold">Show the build steps</string>
+    <string name="build_hide">Hide the build card</string>
+    <string name="build_hidden">The build goes on on the PC  ·  Build 3D shows its steps again</string>
+    <string name="link_pc">Link to PC</string>
+    <string name="link_again">Scan the PC\'s code again</string>
+    <string name="link_title">Link to your PC</string>
+    <string name="link_steps">1  On the PC, open the Scanner tool and press Link phone.\n2  This phone must be on the same Wi-Fi as the PC.\n3  Point this phone at the code on the PC\'s screen.</string>
+    <string name="link_looking">Looking for the code…</string>
+    <string name="cancel">Cancel</string>
+    <string name="scans">Scans on this phone</string>
+    <string name="save_scan">Save scan</string>
+    <string name="stream_on_pc">Live view on the PC</string>
+    <string name="stream_on_phone">Live view on the phone only</string>
+    <string name="viewer_hint">Drag to turn  ·  pinch to zoom  ·  two fingers to move  ·  double-tap: whole scan</string>
+
+    <!-- library texts, in IQScanner's words (these replace the libraries' own) -->
+    <string name="select">Select the USB scanner</string>
+    <string name="camera">Scanner</string>
+    <string name="refresh">Refresh</string>
+    <string name="no_device">No USB scanner found</string>
+    <string name="error_busy_need_replug">The scanner is busy. Unplug it and plug it in again.</string>
+    <string name="error_unknown_need_replug">The scanner could not start. Unplug it and plug it in again.</string>
+    <string name="error_messge_camera_open_unknown">The scanner could not start.</string>
+    <string name="error_messge_camera_open_busy">The scanner is busy.</string>
+</resources>

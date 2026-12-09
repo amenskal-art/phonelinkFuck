@@ -850,6 +850,10 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
     strmh->meta_outbuf = tmp_buf;
     strmh->meta_hold_bytes = strmh->meta_got_bytes;
 
+    /* IQScanner Link 1.1.9.4: what this frame lost on its way goes with it */
+    strmh->hold_damage_at = strmh->damage_at;
+    strmh->hold_lost_packets = strmh->lost_packets;
+
     pthread_cond_broadcast(&strmh->cb_cond);
     pthread_mutex_unlock(&strmh->cb_mutex);
 
@@ -858,6 +862,22 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
     strmh->meta_got_bytes = 0;
     strmh->last_scr = 0;
     strmh->pts = 0;
+    strmh->damage_at = -1;
+    strmh->lost_packets = 0;
+}
+
+/** @internal
+ * IQScanner Link 1.1.9.4: data of the frame being put together was lost here (a packet or a
+ * transfer came back with an error, the camera flagged one, or the frame ran over its
+ * size): the bytes received so far are whole, those from here on may not be.  The first loss
+ * inside the frame counts.  One before its first byte marks it at 0 until then: an empty
+ * packet between two frames, harmless, or the frame's own start, and then it has none (no
+ * JPEG start: nothing comes of it).
+ */
+static inline void _uvc_mark_damage(uvc_stream_handle_t *strmh) {
+    if (strmh->damage_at < 0 || (strmh->damage_at == 0 && strmh->got_bytes > 0))
+        strmh->damage_at = (int32_t) strmh->got_bytes;
+    strmh->lost_packets++;
 }
 
 /** @internal
@@ -904,6 +924,7 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
         if (header_len > payload_len) {
             UVC_DEBUG("bogus packet: actual_len=%zd, header_len=%zd\n", payload_len, header_len);
+            _uvc_mark_damage(strmh);        /* IQScanner Link: its data is lost */
             return;
         }
 
@@ -923,6 +944,7 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
         if (header_info & UVC_STREAM_ERR) {
             UVC_DEBUG("bad packet: error bit set");
+            _uvc_mark_damage(strmh);        /* IQScanner Link: the camera says data was lost */
             return;
         }
 
@@ -931,6 +953,16 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
                around from prior transfers. This means the camera didn't send
                an EOF for the last transfer of the previous frame. */
             _uvc_swap_buffers(strmh);
+        }
+
+        /* IQScanner Link 1.1.9.4: the rest of a frame cut at its maximum size is no frame of
+         * its own: let go until the next frame begins (its frame ID) or this one ends (EOF) */
+        if (UNLIKELY(strmh->skip_rest)) {
+            if (strmh->fid == (header_info & UVC_STREAM_FID)) {
+                if (header_info & UVC_STREAM_EOF) strmh->skip_rest = 0;
+                return;
+            }
+            strmh->skip_rest = 0;
         }
 
         strmh->fid = header_info & UVC_STREAM_FID;
@@ -975,8 +1007,15 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 //        } else {
 //            UVC_DEBUG("bad packet: error bit set");
 //        }
-        if (LIKELY(strmh->got_bytes + data_len > strmh->cur_ctrl.dwMaxVideoFrameSize))
+        uint8_t cut = 0;
+        if (UNLIKELY(strmh->got_bytes + data_len > strmh->cur_ctrl.dwMaxVideoFrameSize)) {
             data_len = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes; /* Avoid overflow. */
+            /* IQScanner Link: the rest of this frame does not fit: it is cut here */
+            if (strmh->damage_at < 0)
+                strmh->damage_at = (int32_t) (strmh->got_bytes + data_len);
+            strmh->lost_packets++;
+            cut = (header_info & UVC_STREAM_EOF) ? 0 : 1;
+        }
         memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
         strmh->got_bytes += data_len;
 
@@ -984,6 +1023,7 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
             strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize) {
             /* The EOF bit is set, so publish the complete frame */
             _uvc_swap_buffers(strmh);
+            strmh->skip_rest = cut;
         }
     }
 }
@@ -1001,8 +1041,18 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
     int resubmit = 1;
 
-    switch (transfer->status) {
+    /* IQScanner Link 1.1.9.4: a transfer that came back with an error is sent again, as a
+     * timed out or stalled one is, and the frame on its way is known to have lost data
+     * there.  Up to 1.1.9.3 each one was let go for good: the stream ran on fewer and fewer
+     * transfers.  A run of errors this long means the device is in trouble: then they are
+     * let go as before (the app starts the stream again).  (Isochronous transfers rarely
+     * come back so: their errors are the packets'.) */
+    if (transfer->status == LIBUSB_TRANSFER_ERROR && ++strmh->error_run < 500) {
+        UVC_DEBUG("transfer error %d, sending it again", (int) strmh->error_run);
+        _uvc_mark_damage(strmh);
+    } else switch (transfer->status) {
         case LIBUSB_TRANSFER_COMPLETED:
+            strmh->error_run = 0;
             if (transfer->num_iso_packets == 0) {
                 /* This is a bulk mode transfer, so it just has one payload transfer */
                 _uvc_process_payload(strmh, transfer->buffer, transfer->actual_length);
@@ -1018,6 +1068,9 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
                     if (pkt->status != 0) {
                         UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
+                        /* IQScanner Link: what the camera sent in it is lost (the frame on
+                         * its way is whole only up to here) */
+                        _uvc_mark_damage(strmh);
                         continue;
                     }
 
@@ -1060,6 +1113,11 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
         case LIBUSB_TRANSFER_STALL:
         case LIBUSB_TRANSFER_OVERFLOW:
             UVC_DEBUG("retrying transfer, status = %d", transfer->status);
+            /* IQScanner Link: data that came in it is not used: the frame lost it */
+            if (transfer->status != LIBUSB_TRANSFER_TIMED_OUT || transfer->actual_length > 0)
+                _uvc_mark_damage(strmh);
+            break;
+        default:
             break;
     }
 
@@ -1265,7 +1323,7 @@ static void _uvc_alloc_iso_transfers(uvc_stream_handle_t *strmh, uint8_t endpoin
     const size_t total_transfer_size = packets * endpoint_bytes_per_packet;
     int transfer_id;
 
-    for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id) {
+    for (transfer_id = 0; transfer_id < strmh->num_transfers; ++transfer_id) {
         struct libusb_transfer *transfer = libusb_alloc_transfer(packets);
         strmh->transfers[transfer_id] = transfer;
         strmh->transfer_bufs[transfer_id] = malloc(total_transfer_size);
@@ -1287,7 +1345,7 @@ static int _uvc_submit_transfers(uvc_stream_handle_t *strmh, int *err) {
     int transfer_id;
     int ret = UVC_SUCCESS;
 
-    for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; transfer_id++) {
+    for (transfer_id = 0; transfer_id < strmh->num_transfers; transfer_id++) {
         ret = libusb_submit_transfer(strmh->transfers[transfer_id]);
         if (ret != UVC_SUCCESS) {
             UVC_DEBUG("libusb_submit_transfer failed: %d", ret);
@@ -1297,7 +1355,7 @@ static int _uvc_submit_transfers(uvc_stream_handle_t *strmh, int *err) {
     *err = ret;
     if (ret != UVC_SUCCESS) {
         int i;
-        for (i = transfer_id; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
+        for (i = transfer_id; i < strmh->num_transfers; i++) {
             free(strmh->transfers[i]->buffer);
             libusb_free_transfer(strmh->transfers[i]);
             strmh->transfers[i] = 0;
@@ -1351,6 +1409,17 @@ uvc_error_t uvc_stream_start(
     strmh->fid = 0;
     strmh->pts = 0;
     strmh->last_scr = 0;
+    /* IQScanner Link 1.1.9.4: nothing lost yet; the transfers to keep on their way (16 where
+     * the host takes small ones only, as 1.0.13) */
+    strmh->damage_at = -1;
+    strmh->hold_damage_at = -1;
+    strmh->lost_packets = 0;
+    strmh->hold_lost_packets = 0;
+    strmh->error_run = 0;
+    strmh->skip_rest = 0;
+    strmh->num_transfers = (strmh->devh->quirks & UVC_QUIRK_SMALL_ISO_TRANSFERS)
+                           ? MIN(LIBUVC_NUM_TRANSFER_BUFS_SMALL, LIBUVC_NUM_TRANSFER_BUFS)
+                           : LIBUVC_NUM_TRANSFER_BUFS;
 
     frame_desc = uvc_find_frame_desc_stream(strmh, ctrl->bFormatIndex, ctrl->bFrameIndex);
     if (!frame_desc) {
@@ -1459,7 +1528,7 @@ uvc_error_t uvc_stream_start(
         _uvc_alloc_iso_transfers(strmh, format_desc->parent->bEndpointAddress,
                                  iso_packets, iso_bytes_per_packet);
     } else {
-        for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS;
+        for (transfer_id = 0; transfer_id < strmh->num_transfers;
              ++transfer_id) {
             transfer = libusb_alloc_transfer(0);
             strmh->transfers[transfer_id] = transfer;
@@ -1495,13 +1564,17 @@ uvc_error_t uvc_stream_start(
             LOGW("isochronous transfers of %d packets refused (%d): %d packets each",
                  (int) iso_packets, err, LIBUVC_PACKETS_PER_TRANSFER_SMALL);
             iso_packets = MIN(iso_frame_packets, LIBUVC_PACKETS_PER_TRANSFER_SMALL);
+            strmh->num_transfers = MIN(LIBUVC_NUM_TRANSFER_BUFS_SMALL, LIBUVC_NUM_TRANSFER_BUFS);
             _uvc_alloc_iso_transfers(strmh, format_desc->parent->bEndpointAddress,
                                      iso_packets, iso_bytes_per_packet);
             submitted = _uvc_submit_transfers(strmh, &err);
         }
         if (isochronous) {
             LOGI("isochronous streaming: %d of %d transfers of %d packets x %d bytes",
-                 submitted, LIBUVC_NUM_TRANSFER_BUFS, (int) iso_packets, (int) iso_bytes_per_packet);
+                 submitted, strmh->num_transfers, (int) iso_packets, (int) iso_bytes_per_packet);
+        } else {
+            LOGI("bulk streaming: %d of %d transfers of %d bytes",
+                 submitted, strmh->num_transfers, (int) strmh->cur_ctrl.dwMaxPayloadTransferSize);
         }
         /* (as before: the stream goes on with the transfers that went) */
         ret = UVC_SUCCESS;
@@ -1612,6 +1685,10 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh) {
 
     frame->sequence = strmh->hold_seq;
     frame->capture_time_finished = strmh->capture_time_finished;
+    /* IQScanner Link 1.1.9.4: what it lost on its way (UVCPreview shows the part before it) */
+    frame->damaged = strmh->hold_damage_at >= 0 ? 1 : 0;
+    frame->damage_at = strmh->hold_damage_at >= 0 ? (uint32_t) strmh->hold_damage_at : 0;
+    frame->lost_packets = strmh->hold_lost_packets;
 
     /* copy the image data from the hold buffer to the frame (unnecessary extra buf?) */
     if (frame->capacity_bytes < strmh->hold_bytes) {

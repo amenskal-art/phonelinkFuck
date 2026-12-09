@@ -17,8 +17,8 @@ android {
         applicationId = "com.iqscanner.link"
         minSdk = 26
         targetSdk = 34
-        versionCode = 121
-        versionName = "1.1.9.3"
+        versionCode = 122
+        versionName = "1.1.9.4"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

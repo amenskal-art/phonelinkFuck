@@ -47,6 +47,18 @@ object Pixels {
     /** The whole-number factor bringing width `w` to at most `maxW`. */
     fun factor(w: Int, maxW: Int) = max(1, (w + maxW - 1) / maxW)
 
+    /**
+     * 1.1.9.4: the reduction the USB library's JPEG decoder makes the live picture with (1, 2, 4
+     * or 8: the ones it does in the decoding itself) for a frame `w` wide: at most LIVE_MAX_W
+     * (UVCPreview.cpp live_denom).  A full-size frame is made small by the same, so the live
+     * picture keeps its size between the two.
+     */
+    fun liveDenom(w: Int): Int {
+        var d = 1
+        while (d < 8 && w / d > LIVE_MAX_W) d *= 2
+        return d
+    }
+
     /** The whole-number factor bringing width `w` closest to `want`. */
     fun nearFactor(w: Int, want: Int) = max(1, (w + want / 2) / want)
 

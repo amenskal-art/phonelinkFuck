@@ -23,6 +23,8 @@
 */
 
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include <linux/time.h>
 #include <unistd.h>
 #include <sys/resource.h>
@@ -40,6 +42,26 @@
 // RGB_565:2
 #define PREVIEW_PIXEL_BYTES 4
 #define FRAME_POOL_SZ MAX_FRAME + 2
+
+/* IQScanner Link 1.1.9.4: the live picture is at most this wide (ScannerSource: Pixels.LIVE_MAX_W) */
+#define LIVE_MAX_WIDTH 1280
+
+/* IQScanner Link 1.1.9.4: a full-size frame is wanted (a segment): set from Java, taken by the
+ * preview thread once a frame came whole.  (One scanner at a time in the app.) */
+static volatile int sWantFullFrame = 0;
+
+static inline int64_t monotonic_us() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* The JPEG decoder's own reduction (1/2, 1/4, 1/8) bringing a frame w wide to the live width. */
+static int live_denom(int w) {
+    int d = 1;
+    while (d < 8 && w / d > LIVE_MAX_WIDTH) d *= 2;
+    return d;
+}
 
 UVCPreview::UVCPreview(uvc_device_handle_t *devh)
         : mPreviewWindow(NULL),
@@ -62,7 +84,15 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
           mFrameCallbackFunc(NULL),
           callbackPixelBytes(2),
           preview_thread(0),
-          capture_thread(0) {
+          capture_thread(0),
+          mLive(NULL),
+          mFramesIn(0),
+          mFramesDamaged(0),
+          mPacketsLost(0),
+          mFramesPartial(0),
+          mFramesFailed(0),
+          mFramesSkipped(0),
+          mDecoderTid(0) {
 
     ENTER();
     pthread_cond_init(&preview_sync, NULL);
@@ -89,6 +119,10 @@ UVCPreview::~UVCPreview() {
     clearPreviewFrame();
     clearCaptureFrame();
     clear_pool();
+    if (mLive) {
+        delete mLive;
+        mLive = NULL;
+    }
     pthread_mutex_destroy(&preview_mutex);
     pthread_cond_destroy(&preview_sync);
     pthread_mutex_destroy(&capture_mutex);
@@ -467,6 +501,7 @@ void UVCPreview::addPreviewFrame(uvc_frame_t *frame) {
     }
     pthread_mutex_unlock(&preview_mutex);
     if (frame) {
+        __atomic_add_fetch(&mFramesSkipped, 1, __ATOMIC_RELAXED);   // (two threads count here)
         recycle_frame(frame);
     }
 }
@@ -485,6 +520,7 @@ uvc_frame_t *UVCPreview::waitPreviewFrame() {
             // from then on, and the newest frames were the ones dropped.
             while (previewFrames.size() > 1) {
                 recycle_frame(previewFrames.remove(0));
+                __atomic_add_fetch(&mFramesSkipped, 1, __ATOMIC_RELAXED);   // (two threads count here)
             }
             frame = previewFrames.remove(0);
         }
@@ -512,6 +548,7 @@ void *UVCPreview::preview_thread_func(void *vptr_args) {
     // (they ran at the default, behind the screen's own threads, on a busy phone)
     setpriority(PRIO_PROCESS, gettid(), THREAD_PRIORITY_URGENT_DISPLAY);
     UVCPreview *preview = reinterpret_cast<UVCPreview *>(vptr_args);
+    if (LIKELY(preview)) preview->mDecoderTid = (int) gettid();
     if (LIKELY(preview)) {
         uvc_stream_ctrl_t ctrl;
         result = preview->prepare_preview(&ctrl);
@@ -587,7 +624,20 @@ void UVCPreview::do_preview(uvc_stream_ctrl_t *ctrl) {
 #if LOCAL_DEBUG
         LOGI("Streaming...");
 #endif
-        if (frameFormatType == UVC_VS_FRAME_MJPEG) {
+        if (frameFormatType == UVC_VS_FRAME_MJPEG && framesOnly) {
+            // IQScanner Link 1.1.9.4: MJPEG made into the live picture at its own size, a damaged
+            // frame giving the rows before its loss (handleMjpeg); full size only for a segment
+            mFramesIn = mFramesDamaged = mPacketsLost = 0;
+            mFramesPartial = mFramesFailed = mFramesSkipped = 0;
+            if (!mLive) mLive = new MjpegLive();
+            for (; LIKELY(isRunning());) {
+                frame_mjpeg = waitPreviewFrame();
+                if (LIKELY(frame_mjpeg)) {
+                    handleMjpeg(frame_mjpeg);
+                    recycle_frame(frame_mjpeg);
+                }
+            }
+        } else if (frameFormatType == UVC_VS_FRAME_MJPEG) {
             // MJPEG mode
             for (; LIKELY(isRunning());) {
                 frame_mjpeg = waitPreviewFrame();
@@ -646,6 +696,109 @@ void UVCPreview::do_preview(uvc_stream_ctrl_t *ctrl) {
     }
 
     EXIT();
+}
+
+/**
+ * IQScanner Link 1.1.9.4: one MJPEG frame.  A full-size frame for a segment when one is
+ * wanted and this frame came whole; else the live picture, moved on by this frame: all of it
+ * from a whole frame, the rows before the loss from a damaged one (the rows below stay as the
+ * frames before showed them).  Up to 1.1.9.3 a damaged frame was thrown away whole, and on a
+ * phone whose USB loses a packet now and then the picture froze in front of detailed things.
+ */
+void UVCPreview::handleMjpeg(uvc_frame_t *in) {
+    const int w = (int) in->width;
+    const int h = (int) in->height;
+    if (UNLIKELY(!mLive || w <= 0 || h <= 0 || !in->data || in->data_bytes < 4)) {
+        mFramesFailed++;
+        return;
+    }
+    mFramesIn++;
+    if (in->damaged) mFramesDamaged++;
+    mPacketsLost += in->lost_packets;
+    const int denom = live_denom(w);
+    const int64_t t0 = monotonic_us();
+
+    // (a frame that lost a packet only before its first byte is whole, or has no start and
+    // does not decode; one that lost data inside may decode without a complaint: never taken)
+    if (__atomic_load_n(&sWantFullFrame, __ATOMIC_ACQUIRE) && (!in->damaged || in->damage_at == 0)) {
+        uvc_frame_t *full = get_frame((size_t) w * h * PREVIEW_PIXEL_BYTES + IQS_INFO_BYTES);
+        if (LIKELY(full)) {
+            if (mLive->decodeWhole((const uint8_t *) in->data, in->data_bytes, (uint8_t *) full->data, w, h)) {
+                __atomic_store_n(&sWantFullFrame, 0, __ATOMIC_RELEASE);
+                // the live picture goes on from this frame too
+                mLive->decodeLive((const uint8_t *) in->data, in->data_bytes, -1, denom);
+                const int us = (int) (monotonic_us() - t0);
+                full->width = (uint32_t) w;
+                full->height = (uint32_t) h;
+                full->frame_format = UVC_FRAME_FORMAT_RGBX;
+                full->step = (size_t) w * PREVIEW_PIXEL_BYTES;
+                full->sequence = in->sequence;
+                full->data_bytes = (size_t) w * h * PREVIEW_PIXEL_BYTES + IQS_INFO_BYTES;
+                putInfo(full, w, h, IQS_INFO_FULL | IQS_INFO_WHOLE, h, us);
+                if (!addCaptureFrame(full)) recycle_frame(full);
+                return;
+            }
+            recycle_frame(full);                // (not whole after all: the live picture)
+        }
+    }
+
+    const int r = mLive->decodeLive((const uint8_t *) in->data, in->data_bytes,
+                                    in->damaged ? (long) in->damage_at : -1L, denom);
+    if (r == MjpegLive::FAILED) {
+        mFramesFailed++;
+        return;
+    }
+    if (r == MjpegLive::PARTIAL) mFramesPartial++;
+    // a picture whose size just changed waits for a whole frame (no black rows on screen)
+    if (!mLive->pictureReady()) return;
+    const int lw = mLive->width();
+    const int lh = mLive->height();
+    const size_t bytes = (size_t) lw * lh * PREVIEW_PIXEL_BYTES;
+    uvc_frame_t *out = get_frame(bytes + IQS_INFO_BYTES);
+    if (UNLIKELY(!out)) return;
+    memcpy(out->data, mLive->picture(), bytes);
+    const int us = (int) (monotonic_us() - t0);
+    out->width = (uint32_t) lw;
+    out->height = (uint32_t) lh;
+    out->frame_format = UVC_FRAME_FORMAT_RGBX;
+    out->step = (size_t) lw * PREVIEW_PIXEL_BYTES;
+    out->sequence = in->sequence;
+    out->data_bytes = bytes + IQS_INFO_BYTES;
+    putInfo(out, lw, lh, r == MjpegLive::PARTIAL ? IQS_INFO_PARTIAL : IQS_INFO_WHOLE, mLive->freshRows(), us);
+    if (!addCaptureFrame(out)) recycle_frame(out);
+}
+
+/** IQScanner Link 1.1.9.4: what goes with the frame to the app, after its pixels (UVCPreview.h). */
+void UVCPreview::putInfo(uvc_frame_t *frame, int width, int height, int flags, int freshRows, int micros) {
+    int32_t info[IQS_INFO_INTS];
+    memset(info, 0, sizeof(info));
+    info[0] = IQS_INFO_MAGIC;
+    info[1] = IQS_INFO_VERSION;
+    info[2] = width;
+    info[3] = height;
+    info[4] = flags;
+    info[5] = freshRows;
+    info[6] = micros;
+    info[7] = (int32_t) mFramesIn;
+    info[8] = (int32_t) mFramesDamaged;
+    info[9] = (int32_t) mPacketsLost;
+    info[10] = (int32_t) mFramesPartial;
+    info[11] = (int32_t) mFramesFailed;
+    info[12] = (int32_t) mFramesSkipped;
+    info[13] = mDecoderTid;
+    memcpy((uint8_t *) frame->data + frame->data_bytes - IQS_INFO_BYTES, info, IQS_INFO_BYTES);
+}
+
+/** IQScanner Link 1.1.9.4: a full-size frame for a segment (its info says so). */
+bool UVCPreview::isFullFrame(uvc_frame_t *frame) {
+    if (!frame || !frame->data || frame->data_bytes < IQS_INFO_BYTES) return false;
+    int32_t info[5];
+    memcpy(info, (const uint8_t *) frame->data + frame->data_bytes - IQS_INFO_BYTES, sizeof(info));
+    return info[0] == IQS_INFO_MAGIC && (info[4] & IQS_INFO_FULL) != 0;
+}
+
+void UVCPreview::requestFullFrame() {
+    __atomic_store_n(&sWantFullFrame, 1, __ATOMIC_RELEASE);
 }
 
 // transfer specific frame data to the Surface(ANativeWindow)
@@ -737,6 +890,12 @@ bool UVCPreview::addCaptureFrame(uvc_frame_t *frame) {
     pthread_mutex_lock(&capture_mutex);
     if (LIKELY(isRunning())) {
         // keep only latest one
+        // IQScanner Link 1.1.9.4: ... but a full-size frame (a segment waits for it) is not
+        // replaced by a live one before the app took it
+        if (captureQueu && isFullFrame(captureQueu) && !isFullFrame(frame)) {
+            pthread_mutex_unlock(&capture_mutex);
+            return false;                       // (the caller recycles it)
+        }
         if (captureQueu) {
             recycle_frame(captureQueu);
         }
@@ -890,7 +1049,10 @@ void UVCPreview::do_capture_callback(JNIEnv *env, uvc_frame_t *frame) {
                     goto SKIP;
                 }
             }
-            jobject buf = env->NewDirectByteBuffer(callback_frame->data, callbackPixelBytes);
+            // IQScanner Link 1.1.9.4: RGBX frames go as they are, with their size (the live
+            // picture is smaller than the scanner's frame) and the info after their pixels
+            const size_t bytes = mFrameCallbackFunc ? callbackPixelBytes : callback_frame->data_bytes;
+            jobject buf = env->NewDirectByteBuffer(callback_frame->data, (jlong) bytes);
             env->CallVoidMethod(mFrameCallbackObj, iframecallback_fields.onFrame, buf);
             env->ExceptionClear();
             env->DeleteLocalRef(buf);

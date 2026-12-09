@@ -12,6 +12,39 @@ Without a PC at hand, the phone scans on its own: the scan is kept on the phone,
 then built in the cloud from the phone (its 3D model comes back to the phone's own
 viewer) or sent to the PC later.
 
+## New in 1.1.9.4
+
+- **No more freezing in front of detailed things (the Honor's lag, part two).** On the
+  Honor the live picture ran at about 6 frames a second and froze for up to 3.5 s while
+  the scanner moved over a carpet or a marble floor, and ran smoothly on plain walls; the
+  MediaTek phone never did. The phone's USB loses a video packet now and then, and a
+  frame that lost one was thrown away whole: the JPEG decoder refuses it. The more detail,
+  the bigger the frame, the more packets it needs, the likelier one of them is lost. The
+  MediaTek phone's USB loses none, so it never showed there.
+  - **Every frame moves the picture on.** The USB library now notes where in a frame data
+    was lost (a packet that came back with an error, the scanner's own error flag, a frame
+    over its size), and the frame still gives the rows decoded from the data before the
+    loss; the rows below stay as the frames before showed them, and a whole frame renews
+    all of it. Never a wrong row: nothing after a loss is shown.
+  - Frames are decoded straight at the live picture's size (half at 1080p: a quarter of
+    the pixels to copy and hand on) with the same settings as before. The full size is
+    decoded only for a segment, and only from a frame that came whole.
+  - 48 USB transfers on their way instead of 16 (MediaTek phones: as before); a transfer
+    that came back with an error is sent again instead of dropped for good; the USB thread
+    no longer stops to call into Java for the scanner's status messages; the USB device
+    check runs once a second instead of every 150 ms.
+  - The tracking follows only pictures with at least 85% of their rows from their own
+    frame; the others are shown with the last pose.
+  - If, at 1080 lines or more, most frames still lose data for 10 s, the scanner steps
+    down one resolution, once per plugging in, and says so (*lost data on this phone's
+    USB in 70% of its frames*): smaller frames need fewer packets. A resolution picked in
+    the settings afterwards is kept.
+  - **Developer menu**: *Over USB: 30 frames a second · 41% lost data on the way (3.2
+    packets a second) · 38% shown in part · 3% not at all · 0% skipped · decoding 6.1 ms*.
+    The PC's log gets the same (`cam_damaged`, `cam_partial`, `cam_failed`,
+    `cam_lost_pkts` in the phone's status). If it still stutters, this line says why.
+  - The library's changes and host tests: `uvccamera/README.md`.
+
 ## New in 1.1.9.3
 
 - **The lag on fast phones, found and fixed: the Resolution setting was ignored.**

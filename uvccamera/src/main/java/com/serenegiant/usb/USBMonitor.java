@@ -64,9 +64,11 @@ public final class USBMonitor {
     public static int USB_OPEN_ERROR_UNKNOWN = 1;
 
     /**
-     * check device interval 150ms
+     * check device interval (IQScanner Link 1.1.9.4: 1 s)
      */
-    private static final int CHECK_DEVICE_RUNNABLE_DELAY = 150;
+    // IQScanner Link 1.1.9.4: once a second (was every 150 ms: two calls into the system's USB
+    // service each time, all the time while streaming; plugging in is also announced by Android)
+    private static final int CHECK_DEVICE_RUNNABLE_DELAY = 1000;
 
     private static final String ACTION_USB_PERMISSION_BASE = "com.serenegiant.USB_PERMISSION.";
     private final String ACTION_USB_PERMISSION = ACTION_USB_PERMISSION_BASE + hashCode();

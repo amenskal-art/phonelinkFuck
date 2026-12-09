@@ -297,6 +297,11 @@ static jint nativeSetCaptureDisplay(JNIEnv *env, jobject thiz,
     RETURN(result, jint);
 }
 
+// IQScanner Link 1.1.9.4: the next frame that comes whole goes to the app at full size (a segment)
+static void nativeRequestFullFrame(JNIEnv *env, jclass clazz) {
+    UVCPreview::requestFullFrame();
+}
+
 //**********************************************************************
 //
 //**********************************************************************
@@ -336,6 +341,8 @@ static JNINativeMethod methods[] = {
         {"nativeSetFrameCallback",    "(JLcom/serenegiant/usb/IFrameCallback;I)I", (void *) nativeSetFrameCallback},
 
         {"nativeSetCaptureDisplay",   "(JLandroid/view/Surface;)I",                (void *) nativeSetCaptureDisplay},
+
+        {"nativeRequestFullFrame",    "()V",                                       (void *) nativeRequestFullFrame},
 };
 
 int register_uvccamera(JNIEnv *env) {

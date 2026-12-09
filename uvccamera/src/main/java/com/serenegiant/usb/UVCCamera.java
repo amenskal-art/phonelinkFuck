@@ -96,6 +96,23 @@ public class UVCCamera {
      */
     public static final int UVC_QUIRK_FRAMES_ONLY = 0x02000000;
 
+    /**
+     * IQScanner Link 1.1.9.4: with {@link #UVC_QUIRK_FRAMES_ONLY} and MJPEG, the frame callback
+     * (RGBX) gets the live picture: the scanner's frame made small by the JPEG decoder itself
+     * (at most 1280 wide), moved on by every frame that came (a frame that lost data on its
+     * way gives the rows before the loss, the rest stays as the frames before showed it).
+     * Each buffer ends with {@link #FRAME_INFO_BYTES} bytes of little-endian ints saying what
+     * it is (UVCPreview.h).  The full size comes once after {@link #requestFullFrame()}, from
+     * a frame that came whole.
+     */
+    public static final int FRAME_INFO_BYTES = 64;
+    public static final int FRAME_INFO_MAGIC = 0x4C535149;
+
+    /** IQScanner Link 1.1.9.4: the next frame that comes whole goes to the frame callback at full size. */
+    public static void requestFullFrame() {
+        nativeRequestFullFrame();
+    }
+
 
     /**
      * libuvc quirks recommended for this device's USB host. MediaTek platforms
@@ -654,5 +671,7 @@ public class UVCCamera {
     private native int nativeSetFrameCallback(final long id_camera, final IFrameCallback callback, final int pixelFormat);
 
     private native int nativeSetCaptureDisplay(final long id_camera, final Surface surface);
+
+    private static native void nativeRequestFullFrame();
 
 }

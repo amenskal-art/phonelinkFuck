@@ -271,11 +271,22 @@ typedef struct uvc_device_info {
  * when too many URBs are queued at once: libusb_submit_transfer may return
  * ENOMEM (errno=12). See https://github.com/libuvc/libuvc/issues/299
  * Keep concurrent transfers in the same range as macOS instead of 100.
+ *
+ * IQScanner Link 1.1.9.4: room for 48 transfers on their way (192 ms of isochronous
+ * video at 32 packets each; bulk: 48 x 16 KB): a USB thread kept from the CPU for a
+ * moment no longer loses video.  Hosts that need the small transfers of 1.0.13
+ * (UVC_QUIRK_SMALL_ISO_TRANSFERS, MediaTek) keep 16 (LIBUVC_NUM_TRANSFER_BUFS_SMALL).
+ * A host that takes fewer goes on with those it took (stream.c).
  */
-#define LIBUVC_NUM_TRANSFER_BUFS 16
+#define LIBUVC_NUM_TRANSFER_BUFS 48
 #else
 #define LIBUVC_NUM_TRANSFER_BUFS 100
 #endif
+#endif
+
+/* IQScanner Link: the transfers on their way with UVC_QUIRK_SMALL_ISO_TRANSFERS (1.0.13's 16). */
+#ifndef LIBUVC_NUM_TRANSFER_BUFS_SMALL
+#define LIBUVC_NUM_TRANSFER_BUFS_SMALL 16
 #endif
 
 /*
@@ -349,6 +360,25 @@ struct uvc_stream_handle {
     /* raw metadata buffer if available */
     uint8_t *meta_outbuf, *meta_holdbuf;
     size_t meta_got_bytes, meta_hold_bytes;
+
+    /* IQScanner Link 1.1.9.4: how many transfers this stream keeps on their way (at most
+     * LIBUVC_NUM_TRANSFER_BUFS). */
+    int num_transfers;
+    /* IQScanner Link 1.1.9.4: where the frame being put together lost data on its way: the
+     * byte offset in it of the first data missing (-1: nothing lost; 0: lost only before its
+     * first byte, see _uvc_mark_damage), and how many USB packets (or transfers) it lost;
+     * hold_*: the same for the frame held for the user.
+     * Up to 1.1.9.3 a frame missing one packet went on as if whole, the JPEG decoder found
+     * it damaged and the frame was thrown away: on a host losing a packet now and then,
+     * big frames (a detailed scene) almost never arrived and the picture froze. */
+    int32_t damage_at, hold_damage_at;
+    uint32_t lost_packets, hold_lost_packets;
+    /* transfers that came back with an error one after another (a device in trouble: let
+     * them go after many, the app starts the stream again) */
+    uint32_t error_run;
+    /* a frame ran over dwMaxVideoFrameSize and was cut: the rest of it is let go (it is no
+     * frame of its own) until the next frame begins */
+    uint8_t skip_rest;
 };
 
 /** Handle on an open UVC device

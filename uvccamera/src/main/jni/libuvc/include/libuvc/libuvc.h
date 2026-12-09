@@ -499,6 +499,17 @@ typedef struct uvc_frame {
     void *metadata;
     /** Size of metadata buffer */
     size_t metadata_bytes;
+    /** IQScanner Link 1.1.9.4: 1 when data of this frame was lost on its way (a USB packet
+     * or transfer came back with an error, the camera flagged an error, or the frame was
+     * cut at dwMaxVideoFrameSize); 0 when nothing is known lost (zero-filled frames: 0). */
+    uint8_t damaged;
+    /** IQScanner Link 1.1.9.4: when damaged, the byte offset in data of the first data lost
+     * inside the frame (the bytes before it are as the camera sent them); 0: lost only before
+     * its first byte (an empty packet between frames: whole; or its own start: no JPEG start,
+     * nothing decodes). */
+    uint32_t damage_at;
+    /** IQScanner Link 1.1.9.4: USB packets (or transfers) lost while this frame was on its way. */
+    uint32_t lost_packets;
 } uvc_frame_t;
 
 /** A callback function to handle incoming assembled UVC frames

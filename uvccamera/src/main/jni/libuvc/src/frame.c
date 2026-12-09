@@ -124,6 +124,10 @@ uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
     out->capture_time = in->capture_time;
     out->capture_time_finished = in->capture_time_finished;
     out->source = in->source;
+    /* IQScanner Link 1.1.9.4: what was lost on the way goes with the frame */
+    out->damaged = in->damaged;
+    out->damage_at = in->damage_at;
+    out->lost_packets = in->lost_packets;
 
     memcpy(out->data, in->data, in->data_bytes);
 

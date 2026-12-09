@@ -76,6 +76,13 @@ void UVCButtonCallback::uvc_button_callback(int button, int state, void *user_pt
 
 	UVCButtonCallback *buttonCallback = reinterpret_cast<UVCButtonCallback *>(user_ptr);
 
+	// IQScanner Link 1.1.9.4: on the USB thread; nothing to do without a Java callback (see
+	// UVCStatusCallback::uvc_status_callback)
+	pthread_mutex_lock(&buttonCallback->button_mutex);
+	const bool wanted = buttonCallback->mButtonCallbackObj != NULL;
+	pthread_mutex_unlock(&buttonCallback->button_mutex);
+	if (!wanted) return;
+
 	JavaVM *vm = getVM();
 	JNIEnv *env = getEnv();
 	bool  isAttached = false;

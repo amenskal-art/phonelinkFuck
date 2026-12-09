@@ -11,6 +11,7 @@ import com.serenegiant.usb.UVCCamera
 import com.serenegiant.usb.UVCControl
 import com.serenegiant.usb.UVCParam
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -21,9 +22,13 @@ import kotlin.math.roundToInt
  * The scanner's frames for the rest of the app: a small copy of every frame (the live
  * stream and the tracking) and, on request, the next frame at full size (a view).
  * Made on the scanner's own thread: the phone's live picture never waits for it.
+ *
+ * 1.1.9.4: `fresh` is the share of the picture's rows (from the top) that came with this
+ * frame; the rest are the frames before's, where this frame lost data on its way over USB
+ * (FrameInfo).  The tracking follows only pictures that are nearly all fresh.
  */
 class FrameHub {
-    class Small(val argb: IntArray, val w: Int, val h: Int, val seq: Long, val tNs: Long)
+    class Small(val argb: IntArray, val w: Int, val h: Int, val seq: Long, val tNs: Long, val fresh: Float = 1f)
     class Gray(val data: ByteArray, val w: Int, val h: Int, val seq: Long, val tNs: Long)
     class Full(val rgbx: ByteArray, val w: Int, val h: Int)
 
@@ -37,6 +42,7 @@ class FrameHub {
     private var gw = 0
     private var gh = 0
     private var tNs = 0L
+    private var freshShare = 1f
     @Volatile var seq = 0L
         private set
     @Volatile var fullWanted = false
@@ -48,7 +54,8 @@ class FrameHub {
 
     /** From the scanner's thread: the newest small frame. Its arrays are swapped in; the
      *  previous ones come back to be filled next time (nothing is copied). */
-    fun publish(argb: IntArray, w: Int, h: Int, g: ByteArray, gWidth: Int, gHeight: Int, t: Long): Pair<IntArray, ByteArray> =
+    fun publish(argb: IntArray, w: Int, h: Int, g: ByteArray, gWidth: Int, gHeight: Int, t: Long,
+                share: Float = 1f): Pair<IntArray, ByteArray> =
         lock.withLock {
             val back = small to gray
             small = argb
@@ -58,6 +65,7 @@ class FrameHub {
             gw = gWidth
             gh = gHeight
             tNs = t
+            freshShare = share
             seq++
             fresh.signalAll()
             back
@@ -70,12 +78,12 @@ class FrameHub {
         val n = sw * sh
         val out = if (reuse != null && reuse.size == n) reuse else IntArray(n)
         System.arraycopy(small, 0, out, 0, n)
-        Small(out, sw, sh, seq, tNs)
+        Small(out, sw, sh, seq, tNs, freshShare)
     }
 
     /** One frame twice: the picture (small, to show) and its tracking copy, of the very same frame. */
     class Both(val argb: IntArray, val w: Int, val h: Int, val gray: ByteArray, val gw: Int, val gh: Int,
-               val seq: Long, val tNs: Long)
+               val seq: Long, val tNs: Long, val fresh: Float = 1f)
 
     /**
      * Copies of the newest frame newer than `after`, both from the same frame: the
@@ -91,7 +99,7 @@ class FrameHub {
         val m = gw * gh
         val g = if (reuseGray != null && reuseGray.size == m) reuseGray else ByteArray(m)
         System.arraycopy(gray, 0, g, 0, m)
-        Both(a, sw, sh, g, gw, gh, seq, tNs)
+        Both(a, sw, sh, g, gw, gh, seq, tNs, freshShare)
     }
 
     /** A copy of the newest tracking frame newer than `after`. */
@@ -104,13 +112,26 @@ class FrameHub {
         Gray(out, gw, gh, seq, tNs)
     }
 
+    /**
+     * 1.1.9.4: asks the scanner's thread for a full-size frame (the USB library makes the live
+     * picture small itself and gives the full size only when asked, from a frame that came
+     * whole).  Set by ScannerSource.
+     */
+    @Volatile var askFull: (() -> Unit)? = null
+
     /** The next frame at full size (for a view), waiting up to timeoutMs. The array is reused
      *  by the next call: use it before asking again (views are made one after another). */
     fun takeFull(timeoutMs: Long): Full? = lock.withLock {
         val start = fullSeq
         fullWanted = true
-        var left = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (fullSeq == start && left > 0) left = fullReady.awaitNanos(left)
+        val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (fullSeq == start) {
+            // (asked again now and then: a stream started again forgets the question)
+            try { askFull?.invoke() } catch (_: Throwable) { }
+            val left = end - System.nanoTime()
+            if (left <= 0) break
+            fullReady.awaitNanos(minOf(left, ASK_AGAIN_NS))
+        }
         fullWanted = false
         val f = full
         if (fullSeq == start || f == null) null else Full(f, fullW, fullH)
@@ -140,6 +161,70 @@ class FrameHub {
         sw = 0
         gw = 0
         seq = 0L
+    }
+
+    companion object {
+        private val ASK_AGAIN_NS = TimeUnit.MILLISECONDS.toNanos(300)
+    }
+}
+
+/**
+ * 1.1.9.4: the scanner's stream over the last second: the frames that came over USB a second,
+ * the shares of them that lost data on their way (USB packets lost, the camera's error flag),
+ * that could be shown only in part (the rows before the loss) or not at all, and that the
+ * decoder never got to (a newer one was waiting); USB packets lost a second; the decoding time.
+ */
+class StreamHealth(@JvmField val framesPerS: Float, @JvmField val damaged: Float, @JvmField val partial: Float,
+                   @JvmField val failed: Float, @JvmField val skipped: Float, @JvmField val packetsLostPerS: Float,
+                   @JvmField val decodeMs: Float) {
+    /** Frames not shown whole: in part, or not at all. */
+    val notWhole: Float get() = (partial + failed).coerceAtMost(1f)
+
+    /** For the developer menu. */
+    fun text(): String {
+        fun pc(v: Float) = "${(v * 100).roundToInt()}%"
+        return "Over USB: ${framesPerS.roundToInt()} frames a second · ${pc(damaged)} lost data on the way " +
+            "(${"%.1f".format(Locale.ROOT, packetsLostPerS)} packets a second) · ${pc(partial)} shown in part · " +
+            "${pc(failed)} not at all · ${pc(skipped)} skipped · decoding ${"%.1f".format(Locale.ROOT, decodeMs)} ms"
+    }
+}
+
+/**
+ * 1.1.9.4: what the USB library says about a frame (after its pixels: UVCPreview.h): its size,
+ * whether it is the scanner's full frame or the live picture, how many rows from the top came
+ * with it, and the stream's counts since it started.  null: a frame without it (uncompressed
+ * modes: the scanner's full frame, whole).
+ */
+class FrameInfo(@JvmField val width: Int, @JvmField val height: Int, @JvmField val flags: Int,
+                @JvmField val freshRows: Int, @JvmField val decodeUs: Int,
+                @JvmField val framesIn: Int, @JvmField val damaged: Int, @JvmField val packetsLost: Int,
+                @JvmField val partial: Int, @JvmField val failed: Int, @JvmField val skipped: Int,
+                @JvmField val decoderTid: Int) {
+    val full: Boolean get() = flags and FULL != 0
+    val whole: Boolean get() = flags and WHOLE != 0
+    /** The share of the rows that came with this frame. */
+    val fresh: Float get() = if (height > 0) (freshRows.toFloat() / height).coerceIn(0f, 1f) else 1f
+
+    companion object {
+        const val BYTES = 64                     // UVCCamera.FRAME_INFO_BYTES
+        const val MAGIC = 0x4C535149             // "IQSL"
+        const val FULL = 1
+        const val PARTIAL = 2
+        const val WHOLE = 4
+
+        fun read(b: ByteBuffer): FrameInfo? {
+            val cap = b.capacity()
+            if (cap < BYTES) return null
+            val o = cap - BYTES
+            val d = b.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+            if (d.getInt(o) != MAGIC) return null
+            val w = d.getInt(o + 8)
+            val h = d.getInt(o + 12)
+            if (w <= 0 || h <= 0 || w.toLong() * h * 4 + BYTES > cap) return null
+            return FrameInfo(w, h, d.getInt(o + 16), d.getInt(o + 20), d.getInt(o + 24), d.getInt(o + 28),
+                d.getInt(o + 32), d.getInt(o + 36), d.getInt(o + 40), d.getInt(o + 44), d.getInt(o + 48),
+                d.getInt(o + 52))
+        }
     }
 }
 
@@ -241,6 +326,8 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
         const val STALL_MS = 4000L          // no frame this long while plugged in: start it again
         const val SLOW_MS = 8000L           // above 1080 lines: this long under SLOW_SHARE of its rate steps down
         const val SLOW_SHARE = 0.5f
+        const val DAMAGED_MS = 10000L       // 1080 lines or more: this long with DAMAGED_SHARE of the frames not whole steps down
+        const val DAMAGED_SHARE = 0.5f
 
         /**
          * A MediaTek phone: its USB host refuses big isochronous transfers (a black picture:
@@ -269,7 +356,7 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
 
     /** The USB video transfers in use, for the developer menu. */
     val transfersText: String
-        get() = if (smallTransfers) "small USB transfers ($smallWhy)" else "32-packet USB transfers"
+        get() = if (smallTransfers) "small USB transfers ($smallWhy)" else "48 USB transfers of 32 packets"
 
     /**
      * 1.1.9.3: the mode is picked from the scanner's own list while the library opens it.
@@ -339,6 +426,19 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
     @Volatile var note = ""
         private set
 
+    /** 1.1.9.4: what the USB library said with the last frame (its counts since the stream started). */
+    @Volatile private var lastInfo: FrameInfo? = null
+    private var healthFrom: FrameInfo? = null
+    private var healthFromMs = 0L
+    /** 1.1.9.4: how the frames came over USB in the last second or so (null: no figures yet). */
+    @Volatile var health: StreamHealth? = null
+        private set
+    /** 1.1.9.4: the resolution was stepped down once for damaged frames since plugging in. */
+    private var damageStepped = false
+    private var damageSinceMs = 0L
+    /** The share of frames not whole, steadied over a few seconds (scenes change). */
+    private var damageEma = 0f
+
     fun takeWorstGap(): Long {
         val g = worstGapMs
         worstGapMs = 0L
@@ -397,6 +497,9 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
 
     fun start() {
         if (helper != null) return
+        // 1.1.9.4: a full-size frame for a segment is asked of the USB library, which makes
+        // the live picture small itself and gives the full size only on request
+        frames.askFull = { UVCCamera.requestFullFrame() }
         helper = CameraHelper().also { it.setStateCallback(stateCallback) }
     }
 
@@ -442,10 +545,12 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
         }
         val h = helper ?: return
         val now = nowMs()
+        updateHealth(now)
         val last = maxOf(lastFrameMs, liveSinceMs)
         if (last == 0L || now - last < STALL_MS) {
             if (stallStage != 0 && now - lastFrameMs < STALL_MS) stallStage = 0       // flowing again
             checkSlow(h, now)
+            checkDamaged(h, now)
             return
         }
         if (stallStage > 0 && now - stallActionMs < STALL_MS * stallStage) return  // the last try needs its time
@@ -508,6 +613,62 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
         stepDown(h, height, "ran at only ${fps.roundToInt()} fps")
     }
 
+    /**
+     * 1.1.9.4: the frames of the last second from the USB library's counts (FrameInfo): how
+     * many came, how many lost data on their way, how many could be shown only in part or not
+     * at all.  For the developer menu and the PC's log; and checkDamaged.
+     */
+    private fun updateHealth(now: Long) {
+        val i = lastInfo ?: run {
+            health = null
+            return
+        }
+        val from = healthFrom
+        if (from == null || i.framesIn < from.framesIn) {        // (a stream started again: counts from 0)
+            healthFrom = i
+            healthFromMs = now
+            return
+        }
+        val ms = now - healthFromMs
+        if (ms < 900L) return
+        val n = i.framesIn - from.framesIn
+        val s = ms / 1000f
+        health = StreamHealth(n / s, share(i.damaged - from.damaged, n), share(i.partial - from.partial, n),
+            share(i.failed - from.failed, n), share(i.skipped - from.skipped, n + i.skipped - from.skipped),
+            (i.packetsLost - from.packetsLost) / s, i.decodeUs / 1000f)
+        healthFrom = i
+        healthFromMs = now
+    }
+
+    private fun share(a: Int, n: Int) = if (n > 0) (a.toFloat() / n).coerceIn(0f, 1f) else 0f
+
+    /**
+     * 1.1.9.4: at 1080 lines or more, a stream where most frames lose data on their way over
+     * this phone's USB (shown only in part, or not at all) for DAMAGED_MS steps down once: a
+     * smaller frame needs fewer USB packets, so far fewer frames lose one (the picture and
+     * the tracking get whole frames again).  Once per plugging in: a resolution picked again
+     * in the settings is kept.
+     */
+    private fun checkDamaged(h: ICameraHelper, now: Long) {
+        val hl = health
+        if (hl == null || now - liveSinceMs < 3000L) {
+            damageEma = 0f
+            damageSinceMs = 0L
+            return
+        }
+        damageEma += 0.25f * (hl.notWhole - damageEma)
+        val bad = !damageStepped && height >= 1080 && hl.framesPerS >= 5f && damageEma >= DAMAGED_SHARE
+        if (!bad) {
+            damageSinceMs = 0L
+            return
+        }
+        if (damageSinceMs == 0L) damageSinceMs = now
+        if (now - damageSinceMs < DAMAGED_MS) return
+        damageSinceMs = 0L
+        damageStepped = true
+        stepDown(h, height, "lost data on this phone's USB in ${(damageEma * 100).roundToInt()}% of its frames")
+    }
+
     private fun setState(s: State, text: String) {
         state = s
         cb.onScannerState(s, text)
@@ -537,17 +698,32 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
 
     private val frameCallback = IFrameCallback { frame: ByteBuffer -> onFrame(frame) }
 
-    /** On the scanner's thread: a view's full frame when one is wanted, then the small copies. */
+    /**
+     * On the scanner's thread: a view's full frame when one is wanted, then the small copies.
+     * 1.1.9.4: from MJPEG the USB library hands over the live picture, already small (made so
+     * by the JPEG decoder itself), and the scanner's full frame only when asked (FrameInfo
+     * says which); uncompressed modes still give the full frame every time.
+     */
     private fun onFrame(frame: ByteBuffer) {
-        val w = width
-        val h = height
+        val info = FrameInfo.read(frame)
+        if (info != null) lastInfo = info
+        val full = info == null || info.full
+        val w = info?.width ?: width
+        val h = info?.height ?: height
         if (w <= 0 || h <= 0 || frame.capacity() < w * h * 4) {
             badFrames++
             return
         }
         try {
-            if (frames.fullWanted) frames.putFull(frame, w, h)
-            val f = Pixels.factor(w, Pixels.LIVE_MAX_W)
+            // a segment only from a frame that came whole
+            if (full && frames.fullWanted && (info == null || info.whole)) frames.putFull(frame, w, h)
+            // the live picture: the full frame made small as the library makes it (1/2, 1/4, 1/8),
+            // or the library's own live picture as it is
+            val f = when {
+                info == null -> Pixels.factor(w, Pixels.LIVE_MAX_W)
+                full -> Pixels.liveDenom(w)
+                else -> 1
+            }
             val sw = w / f
             val sh = h / f
             if (work.size != sw * sh) work = IntArray(sw * sh)
@@ -561,7 +737,7 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
             val gh = sh / g
             if (grayWork.size != gw * gh) grayWork = ByteArray(gw * gh)
             Pixels.grayOf(work, sw, sh, g, grayWork)
-            val back = frames.publish(work, sw, sh, grayWork, gw, gh, System.nanoTime())
+            val back = frames.publish(work, sw, sh, grayWork, gw, gh, System.nanoTime(), info?.fresh ?: 1f)
             work = back.first
             grayWork = back.second
         } catch (_: RuntimeException) {
@@ -653,6 +829,10 @@ class ScannerSource(private val prefs: PhonePrefs, private val cb: Callback) {
             id = null
             stallStage = 0
             corrected = false
+            damageStepped = false
+            lastInfo = null
+            healthFrom = null
+            health = null
             bridgeFor = null
             bridge = null
             fps = 0f

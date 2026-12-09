@@ -551,6 +551,12 @@ class MainActivity : Activity(), LinkClient.Listener, ScannerSource.Callback, Pa
                     tracker = tr
                 }
                 tr.hfovDeg = aim.hfovDeg
+                // 1.1.9.4: a picture only partly from its frame (it lost data on its way over USB:
+                // the rows below are older) is shown, not followed: older rows would look still
+                if (fr.fresh < TRACK_FRESH) {
+                    showUntracked(tr, fr)
+                    continue
+                }
                 try {
                     tr.process(fr.gray, fr.tNs)
                 } catch (_: RuntimeException) {
@@ -565,6 +571,13 @@ class MainActivity : Activity(), LinkClient.Listener, ScannerSource.Callback, Pa
         trackGen++
         tracking?.interrupt()
         tracking = null
+    }
+
+    /** 1.1.9.4: a picture shown without being followed: with the last pose, its grid fading meanwhile. */
+    private fun showUntracked(tr: VisualTracker, fr: FrameHub.Both) {
+        val bmp = hud.spareBitmap(fr.w, fr.h)
+        bmp.setPixels(fr.argb, 0, fr.w, 0, 0, fr.w, fr.h)
+        hud.showFrame(HudView.Shown(bmp, fr.w, fr.h, fr.tNs, null, tr.shownPose()))
     }
 
     private fun onTracked(tr: VisualTracker, fr: FrameHub.Both) {
@@ -629,7 +642,9 @@ class MainActivity : Activity(), LinkClient.Listener, ScannerSource.Callback, Pa
             .put("t", System.currentTimeMillis()).put("scan", scanKey())
         if (p != null && ok) meta.put("pose", poseJson(p))
         viewExec.execute {
-            val full = scanner.frames.takeFull(800)
+            // (1.1.9.4: from a frame that came whole: on a USB losing packets now and then the
+            // next one or two may not; more time for one)
+            val full = scanner.frames.takeFull(1500)
             if (full == null) {
                 ui.post { hud.notice("Segment skipped: the scanner sent nothing") }
                 return@execute
@@ -793,6 +808,12 @@ class MainActivity : Activity(), LinkClient.Listener, ScannerSource.Callback, Pa
         if (scanner.restarts > 0) o.put("restarts", scanner.restarts)
         if (scanner.state == ScannerSource.State.LIVE) {
             o.put("cam_fps", Math.round(scanner.fps * 10f) / 10f)
+            // 1.1.9.4: frames that lost data on their way over the phone's USB (for the PC's log)
+            scanner.health?.let { hl ->
+                o.put("cam_damaged", Math.round(hl.damaged * 100f)).put("cam_partial", Math.round(hl.partial * 100f))
+                    .put("cam_failed", Math.round(hl.failed * 100f))
+                    .put("cam_lost_pkts", Math.round(hl.packetsLostPerS * 10f) / 10f)
+            }
             // the longest wait between two of the scanner's frames since the last status (stutters)
             val gap = scanner.takeWorstGap()
             o.put("cam_gap_ms", gap)
@@ -2254,6 +2275,7 @@ class MainActivity : Activity(), LinkClient.Listener, ScannerSource.Callback, Pa
                 if (scanner.fps > 0f) append(" · receiving ").append("%.0f".format(scanner.fps)).append(" fps")
                 append(" · ").append(scanner.transfersText)
                 append("\nLive view on this phone: ").append("%.0f".format(hud.shownFps)).append(" updates a second")
+                scanner.health?.let { append("\n").append(it.text()) }
             }
             append("\nSettings: put back ").append(keeper.reapplied).append(" times")
             if (scanner.restarts > 0) append(" · stream restarted ").append(scanner.restarts).append(" times")
@@ -2325,6 +2347,8 @@ class MainActivity : Activity(), LinkClient.Listener, ScannerSource.Callback, Pa
         private const val PC_BUILD_WAIT_MS = 45_000L
         private const val VIEW_QUALITY = 92
         private const val SHARP_OK = 0.55
+        /** 1.1.9.4: a picture is followed when at least this share of its rows came with its frame. */
+        private const val TRACK_FRESH = 0.85f
         private val BUILD_STEPS = listOf("send" to "Uploading scan data", "gpu" to "Preparing the 3D engine",
             "model" to "Reconstructing in 3D", "clean" to "Refining surfaces",
             "download" to "Receiving the 3D model", "load" to "Adding to the scene on the PC")

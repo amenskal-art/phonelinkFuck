@@ -76,6 +76,16 @@ void UVCStatusCallback::uvc_status_callback(uvc_status_class status_class, int e
 
 	UVCStatusCallback *statusCallback = reinterpret_cast<UVCStatusCallback *>(user_ptr);
 
+	// IQScanner Link 1.1.9.4: this runs on the USB thread, which hands every video transfer
+	// back to the host.  With nobody to tell (the app sets no status callback) it no longer
+	// joins the Java VM and leaves it again for each status message of the camera (some
+	// cameras send one for every change of their automatic exposure, a stream of them while
+	// the scanner moves): that work held the video transfers back.
+	pthread_mutex_lock(&statusCallback->status_mutex);
+	const bool wanted = statusCallback->mStatusCallbackObj != NULL;
+	pthread_mutex_unlock(&statusCallback->status_mutex);
+	if (!wanted) return;
+
 	JavaVM *vm = getVM();
 	JNIEnv *env = getEnv();
 	bool  isAttached = false;

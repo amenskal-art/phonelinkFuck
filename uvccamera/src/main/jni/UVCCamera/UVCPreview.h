@@ -30,6 +30,7 @@
 #include <android/native_window.h>
 #include "objectarray.h"
 #include "ConvertHelper.h"
+#include "MjpegLive.h"
 
 #pragma interface
 
@@ -55,6 +56,24 @@ typedef int (*convFunc_t)(uvc_frame_t *in, uvc_frame_t *out);
 typedef struct {
     jmethodID onFrame;
 } Fields_iframecallback;
+
+/*
+ * IQScanner Link 1.1.9.4: what goes with each RGBX frame to the app: little-endian ints at
+ * the end of the ByteBuffer, after the pixels.  ScannerSource.kt reads them (FrameInfo).
+ *   [0] IQS_INFO_MAGIC  [1] version  [2] width  [3] height  [4] flags  [5] rows from this
+ *   frame (from the top)  [6] decoding time (us)  [7] frames put together from the USB data
+ *   [8] ... that lost data on their way  [9] USB packets lost  [10] frames shown with rows
+ *   from before  [11] frames of which nothing could be used  [12] frames not decoded (a
+ *   newer one was waiting)  [13] the decoding thread's id  [14..15] 0
+ * The counts are since the stream started.
+ */
+#define IQS_INFO_MAGIC 0x4C535149       // "IQSL"
+#define IQS_INFO_VERSION 1
+#define IQS_INFO_INTS 16
+#define IQS_INFO_BYTES (IQS_INFO_INTS * 4)
+#define IQS_INFO_FULL 1                 // the scanner's full frame (asked for, for a segment)
+#define IQS_INFO_PARTIAL 2              // the rows below the fresh ones are from frames before
+#define IQS_INFO_WHOLE 4                // every row from this frame
 
 class UVCPreview {
 private:
@@ -89,6 +108,22 @@ private:
     Fields_iframecallback iframecallback_fields;
     int mPixelFormat;
     size_t callbackPixelBytes;
+// IQScanner Link 1.1.9.4: the MJPEG frames into the live picture (only on the preview thread)
+    MjpegLive *mLive;
+    // counts since the stream started (they go to the app with each frame)
+    volatile uint32_t mFramesIn;
+    volatile uint32_t mFramesDamaged;
+    volatile uint32_t mPacketsLost;
+    volatile uint32_t mFramesPartial;
+    volatile uint32_t mFramesFailed;
+    volatile uint32_t mFramesSkipped;
+    volatile int mDecoderTid;
+
+    void handleMjpeg(uvc_frame_t *in);
+
+    void putInfo(uvc_frame_t *frame, int width, int height, int flags, int freshRows, int micros);
+
+    static bool isFullFrame(uvc_frame_t *frame);
 // improve performance by reducing memory allocation
     pthread_mutex_t pool_mutex;
     ObjectArray<uvc_frame_t *> mFramePool;
@@ -155,6 +190,9 @@ public:
     int startPreview();
 
     int stopPreview();
+
+    /** IQScanner Link 1.1.9.4: the next frame that comes whole goes to the app at full size (a segment). */
+    static void requestFullFrame();
 
     inline const bool isCapturing() const;
 
